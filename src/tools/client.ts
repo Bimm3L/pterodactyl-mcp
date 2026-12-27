@@ -57,8 +57,16 @@ export function registerClientTools(
     },
     async ({ server_id, action }) => {
       try {
+        // The DragonsPerformance plugin reads this file at the next start, so the
+        // dashboard can say why the server restarted. Never blocks the action itself.
+        let reason_stored: boolean | undefined;
+        if (action === "start" || action === "restart") {
+          reason_stored = await ptero.client
+            .writeFile(server_id, "/neustart-grund.txt", "claude\n")
+            .then(() => true, () => false);
+        }
         await ptero.client.sendPowerAction(server_id, action);
-        return json({ success: true, action });
+        return json({ success: true, action, reason_stored });
       } catch (e) {
         return error(e);
       }
