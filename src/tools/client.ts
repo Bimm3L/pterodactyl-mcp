@@ -1,7 +1,59 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { PterodactylClient } from "../lib/pterodactyl.js";
+import { PterodactylError, type PterodactylClient } from "../lib/pterodactyl.js";
 import { attrs, attrsList, json, error } from "./helpers.js";
+
+// The DragonsPerformance plugin (repo homelab, services/minecraft/performance) reads this
+// file at the next start, so the dashboard can say why the server restarted.
+const REASON_FILE = "neustart-grund.txt";
+const REASON_KEEP_MS = 10 * 60_000; // a younger reason belongs to this restart
+const REASON_DEADLINE_MS = 5_000;
+const CLEAN_STOP_DIR = "/plugins/DragonsPerformance";
+const CLEAN_STOP_FILE = "sauber-beendet.txt"; // there from a clean stop until the next start
+
+/**
+ * Stores "claude" as the reason of the restart this action causes. Returns whether it was
+ * written; never throws and gives up after a few seconds, the power action goes out either
+ * way. Not written if
+ * - no new start follows (stop, kill, start on a running server) or one is already under way,
+ * - the server is off after a crash: the crash is not Claude's restart,
+ * - someone just left a more precise reason such as "plugin".
+ * The panel caches the state for up to 20 s, so a start relies on the clean-stop file alone.
+ */
+async function storeRestartReason(
+  ptero: PterodactylClient,
+  serverId: string,
+  action: string,
+): Promise<boolean> {
+  if (action !== "start" && action !== "restart") return false;
+  let expired = false;
+  const store = async () => {
+    const find = async (dir: string, name: string) =>
+      attrsList(await ptero.client.listFiles(serverId, dir)).data.find((f) => f.name === name);
+    const state = attrs(await ptero.client.getResourceUsage(serverId)).current_state;
+    if (state === "starting") return false;
+    if (!(action === "restart" && state === "running") && !(await find(CLEAN_STOP_DIR, CLEAN_STOP_FILE))) {
+      return false;
+    }
+    const old = await find("/", REASON_FILE);
+    if (old?.modified_at && Date.now() - Date.parse(old.modified_at) < REASON_KEEP_MS) return false;
+    if (expired) return false;
+    await ptero.client.writeFile(serverId, "/" + REASON_FILE, "claude\n");
+    return true;
+  };
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      resolve(false);
+    }, REASON_DEADLINE_MS);
+  });
+  try {
+    return await Promise.race([store().catch(() => false), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function registerClientTools(
   server: McpServer,
@@ -57,8 +109,18 @@ export function registerClientTools(
     },
     async ({ server_id, action }) => {
       try {
-        await ptero.client.sendPowerAction(server_id, action);
-        return json({ success: true, action });
+        const reason_stored = await storeRestartReason(ptero, server_id, action);
+        try {
+          await ptero.client.sendPowerAction(server_id, action);
+        } catch (e) {
+          // Refused: the next crash or manual restart must not get this reason. After a gateway
+          // or network error the restart may still be under way, so the file stays.
+          if (reason_stored && e instanceof PterodactylError && e.status < 500) {
+            await ptero.client.deleteFiles(server_id, "/", [REASON_FILE]).catch(() => {});
+          }
+          throw e;
+        }
+        return json({ success: true, action, reason_stored });
       } catch (e) {
         return error(e);
       }
